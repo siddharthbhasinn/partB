@@ -79,43 +79,246 @@ public class BParticleSimMesh : MonoBehaviour
     ///         on initialization. Then when updating you need to remember a particular trick about the spring forces
     ///         generated between particles. 
     /// </summary>
-    void Start()
-    {
 
+    // public inspector fields
+    public Transform groundPlaneTransform;
+    public bool handlePlaneCollisions = true;
+    public float particleMass = 1f;
+    public bool useGravity = true;
+    public Vector3 gravityValue = new Vector3(0, -9.8f, 0);
+
+    Mesh meshRef;
+    BParticle[] particles;
+    BPlane groundPlane;
+    Vector3[] baseVertices;
+
+    void Start()
+    { // getting mesh references and storing the vertices
+        meshRef = GetComponent<MeshFilter>().mesh;
+        baseVertices = meshRef.vertices;
+
+        InitPlane();
+        InitParticles();
+        InitSprings();
     }
 
+    void InitPlane()
+    {
+        if (groundPlaneTransform == null)
+            return;
+        // storing plane point and normal
+        groundPlane.position = groundPlaneTransform.position;
+        groundPlane.normal = groundPlaneTransform.up.normalized;
+    }
 
+    void InitParticles()
+    {
+        int n = baseVertices.Length;
+        particles = new BParticle[n];
 
-    /*** BIG HINT: My solution code has as least the following functions
-     * InitParticles()
-     * InitPlane()
-     * UpdateMesh() (remember the hint above regarding global and local coords)
-     * ResetParticleForces()
-     * ...
-     ***/
+        for (int i = 0; i < n; i++)
+        {
+            particles[i].position = transform.TransformPoint(baseVertices[i]);
+            particles[i].velocity = Vector3.zero;
+            particles[i].mass = particleMass;
+            particles[i].attachedSprings = new List<BSpring>();
+            particles[i].attachedToContact = false;
+            particles[i].currentForces = Vector3.zero;
+        }
+    }
 
+    void InitSprings()
+    {
+        int n = particles.Length;
 
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = i + 1; j < n; j++)
+            {
+                BSpring s = new BSpring();
+                s.ks = defaultSpringKS;
+                s.kd = defaultSpringKD;
 
-    /// <summary>
-    /// Draw a frame with some helper debug render code
-    /// </summary>
+                float dist = Vector3.Distance(particles[i].position, particles[j].position);
+                s.restLength = dist;
+
+                s.attachedParticle = j;
+                particles[i].attachedSprings.Add(s);
+
+                BSpring mirror = s;
+                mirror.attachedParticle = i;
+                particles[j].attachedSprings.Add(mirror);
+            }
+        }
+    }
+
+    void ResetForces()
+    {
+        for (int i = 0; i < particles.Length; i++)
+            // clearing forces each frame
+            particles[i].currentForces = Vector3.zero;
+    }
+
+    void ApplyGravity()
+    {
+        if (!useGravity)
+            return;
+
+        for (int i = 0; i < particles.Length; i++)
+            // adding the gravity force
+            particles[i].currentForces += gravityValue * particles[i].mass;
+    }
+
+    void ApplySpringForces()
+    {
+        for (int i = 0; i < particles.Length; i++)
+        {
+            var p = particles[i];
+
+            for (int s = 0; s < p.attachedSprings.Count; s++)
+            {
+                BSpring spring = p.attachedSprings[s];
+                int j = spring.attachedParticle;
+
+                // avoid double-applying forces for the same pair (i,j)
+                if (i > j)
+                    continue;
+
+                // Positions of both the particles
+                Vector3 xi = particles[i].position;
+                Vector3 xj = particles[j].position;
+                // Velocity of both the particles
+                Vector3 vi = particles[i].velocity;
+                Vector3 vj = particles[j].velocity;
+
+                Vector3 deltaX = xi - xj;
+                // distance between particles
+                float dist = deltaX.magnitude;
+                if (dist == 0f)
+                    continue;
+
+                Vector3 dir = deltaX / dist;
+
+                // NOTE: match assignment formula: ks((l - |xi-xj|) * dir) - kd((vi-vj)·dir)dir
+                float stretch = spring.restLength - dist;
+                float relVel = Vector3.Dot(vi - vj, dir);
+
+                Vector3 force = spring.ks * stretch * dir - spring.kd * relVel * dir;
+
+                // applying force to one particle and opposite to another
+                particles[i].currentForces += force;
+                particles[j].currentForces -= force;
+            }
+        }
+    }
+
+    void ApplyContactForces()
+    {
+        if (!handlePlaneCollisions)
+            return;
+
+        for (int i = 0; i < particles.Length; i++)
+        {
+            Vector3 pos = particles[i].position;
+            Vector3 n = groundPlane.normal;
+            float d = Vector3.Dot(pos - groundPlane.position, n);
+
+            if (d < 0f)
+            {
+                if (!particles[i].attachedToContact)
+                {
+                    particles[i].attachedToContact = true;
+
+                    BContactSpring cs = new BContactSpring();
+                    cs.ks = contactSpringKS;
+                    cs.kd = contactSpringKD;
+                    cs.attachPoint = pos - d * n;
+                    cs.restLength = 0f;
+
+                    particles[i].contactSpring = cs;
+                }
+
+                var c = particles[i].contactSpring;
+                Vector3 xp = particles[i].position;
+                Vector3 xg = c.attachPoint;
+
+                Vector3 penVec = xp - xg;
+                float depth = Vector3.Dot(penVec, n);
+
+                Vector3 fs = -c.ks * depth * n;
+
+                float vn = Vector3.Dot(particles[i].velocity, n);
+                Vector3 fd = -c.kd * vn * n;
+
+                particles[i].currentForces += fs + fd;
+            }
+            else
+            {
+                particles[i].attachedToContact = false;
+                particles[i].contactSpring = default(BContactSpring);
+            }
+        }
+    }
+
+    void Integrate(float dt)
+    {
+        for (int i = 0; i < particles.Length; i++)
+        {
+            Vector3 v = particles[i].velocity;
+            Vector3 f = particles[i].currentForces;
+            // Updating velocity and position
+            v += (f / particles[i].mass) * dt;
+            particles[i].velocity = v;
+
+            particles[i].position += v * dt;
+        }
+    }
+
+    void UpdateMesh()
+    {
+        Vector3[] newVerts = new Vector3[particles.Length];
+
+        for (int i = 0; i < particles.Length; i++)
+            newVerts[i] = transform.InverseTransformPoint(particles[i].position);
+
+        meshRef.vertices = newVerts;
+        // updating normals and mesh bounds
+        meshRef.RecalculateNormals();
+        meshRef.RecalculateBounds();
+    }
+
+    void FixedUpdate()
+    {
+        float dt = Time.fixedDeltaTime;
+
+        ResetForces();
+        // Adding forces and gravity
+        ApplyGravity();
+        ApplySpringForces();
+        ApplyContactForces();
+        // Moving the particles and redrawing mesh
+        Integrate(dt);
+        UpdateMesh();
+    }
+
     public void Update()
     {
-        /* This will work if you have a correctly made particles array
-        if (debugRender)
+        
+        if (debugRender && particles != null)
         {
-            int particleCount = particles.Length;
-            for (int i = 0; i < particleCount; i++)
+            for (int i = 0; i < particles.Length; i++)
             {
-                Debug.DrawLine(particles[i].position, particles[i].position + particles[i].currentForces, Color.blue);
+                Debug.DrawLine(particles[i].position,
+                                particles[i].position + particles[i].currentForces * 0.001f,
+                                Color.blue);
 
-                int springCount = particles[i].attachedSprings.Count;
-                for (int j = 0; j < springCount; j++)
+                foreach (var s in particles[i].attachedSprings)
                 {
-                    Debug.DrawLine(particles[i].position, particles[particles[i].attachedSprings[j].attachedParticle].position, Color.red);
+                    Debug.DrawLine(particles[i].position,
+                                    particles[s.attachedParticle].position,
+                                    Color.red);
                 }
             }
         }
-        */
     }
 }
